@@ -15,6 +15,7 @@ public partial class MainWindow : Window
     // Alt pencereler oturumu paylaşabilsin diye ortam saklanıyor — aynı
     // CoreWebView2Environment kullanılmazsa çerezler paylaşılmaz.
     private CoreWebView2Environment? _env;
+    private SyncService? _sync;
 
     public MainWindow(Settings settings, TrayIcon tray)
     {
@@ -117,6 +118,10 @@ public partial class MainWindow : Window
 
             _webReady = true;
             core.Navigate(_settings.ServerUrl);
+
+            // Dosya eşitleme: CdriveApi çerezler için CoreWebView2'ye ihtiyaç duyduğundan
+            // ancak çekirdek hazır olduktan sonra başlatılabilir.
+            StartSync(core);
         }
         catch (Exception ex)
         {
@@ -125,6 +130,42 @@ public partial class MainWindow : Window
                 "WebView2 çalışma zamanı eksik veya bozuk olabilir. Microsoft Edge kuruluysa " +
                 "normalde hazırdır.\n\n" + ex.Message);
         }
+    }
+
+    private void StartSync(CoreWebView2 core)
+    {
+        try
+        {
+            if (_sync is not null) return;   // yeniden başlatma (RetryButton vb.) ikinci servis açmasın
+            _sync = new SyncService(_settings, core, (title, message) =>
+                Dispatcher.BeginInvoke(new Action(() => _tray.ShowNotification(title, message))));
+            _tray.AttachSync(_sync);
+            _sync.Start();
+        }
+        catch (Exception ex)
+        {
+            Log.Write($"eşitleme başlatılamadı: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Tepsi menüsü "Cdrive'da aç": Office dosyalarını Cdrive'ın kendi düzenleyicisinde
+    /// (/office/{id}) açar. Diğer dosyalar için web uygulamasının tek dosyaya giden bir
+    /// yolu bilinmiyor; sürücü kökü açılır (eşitlenen dosyalar kökte durur).
+    /// </summary>
+    public void OpenFileInCdrive(string fileId, string localPath)
+    {
+        if (!_webReady || Web.CoreWebView2 is null) { ShowAndActivate(); return; }
+        if (SyncLogic.IsOfficeFile(localPath) && !string.IsNullOrEmpty(fileId))
+        {
+            Web.CoreWebView2.Navigate($"{_settings.ServerUrl}/office/{Uri.EscapeDataString(fileId)}");
+        }
+        else
+        {
+            Web.CoreWebView2.Navigate(_settings.ServerUrl);
+            _tray.ShowNotification("Cdrive", $"\"{Path.GetFileName(localPath)}\" sürücünün kökünde.");
+        }
+        ShowAndActivate();
     }
 
     /// <summary>
@@ -149,6 +190,8 @@ public partial class MainWindow : Window
         if (e.IsSuccess)
         {
             Splash.Visibility = Visibility.Collapsed;
+            // Giriş yapılmadığı için duran eşitlemeler varsa hemen yeniden baksın.
+            _sync?.Kick();
             // Giriş yapılmadığı için bekleyen dosyalar varsa, giriş tamamlandığı
             // anda (herhangi bir sayfa yüklenince) gönder.
             await FlushPendingAsync();
@@ -230,6 +273,13 @@ public partial class MainWindow : Window
 
         SaveWindowPlacement();
         base.OnClosing(e);
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        _sync?.Dispose();
+        _sync = null;
+        base.OnClosed(e);
     }
 
     /// <summary>Tepsi menüsündeki "Çıkış" — kapatma engellemesini atlayarak gerçekten kapatır.</summary>

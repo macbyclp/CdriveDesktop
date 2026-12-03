@@ -1,0 +1,27 @@
+name: build-windows
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Derle
+        run: dotnet build CdriveDesktop.csproj -c Release
+
+      - name: Mantık testleri (--selftest)
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Recurse -Filter Cdrive.exe bin/Release | Select-Object -First 1
+          if (-not $exe) { throw "Cdrive.exe bulunamadı" }
+          $p = Start-Process -FilePath $exe.FullName -ArgumentList '--selftest' -Wait -PassThru -NoNewWindow -RedirectStandardOutput selftest.txt
+          Get-Content selftest.txt
+          if ($p.ExitCode -ne 0) { throw "selftest başarısız: $($p.ExitCode)" }
