@@ -35,6 +35,8 @@ public static class SelfTest
         TestCommandLineParsing();
         TestFileNameEncoding();
         TestApiErrorMessages();
+        TestSyncLogic();
+        TestSyncStore();
 
         Log.AppendLine($"\n=== {_pass} geçti, {_fail} başarısız ===");
         Console.Write(Log.ToString());
@@ -272,5 +274,72 @@ public static class SelfTest
         Check("alt-yol korunuyor", MainWindow.BasePathOfPublic("http://localhost:3000/cdrive") == "/cdrive");
         Check("sondaki eğik çizgili alt-yol", MainWindow.BasePathOfPublic("http://localhost:3000/cdrive/") == "/cdrive");
         Check("bozuk adres çökmüyor", MainWindow.BasePathOfPublic("bu bir adres degil") == "");
+    }
+
+    private static void TestSyncLogic()
+    {
+        Log.AppendLine("\n[dosya eşitleme mantığı]");
+        Check("~$ kilit dosyası yok sayılıyor", SyncLogic.IsIgnoredFileName(@"C:\x\~$rapor.xlsx"));
+        Check(".tmp yok sayılıyor", SyncLogic.IsIgnoredFileName("~WRD0000.tmp") && SyncLogic.IsIgnoredFileName("a.TMP"));
+        Check("normal dosya yok sayılmıyor", !SyncLogic.IsIgnoredFileName(@"C:\x\rapor.xlsx"));
+        Check("boş ad yok sayılıyor", SyncLogic.IsIgnoredFileName(""));
+
+        var stamp = new DateTime(2026, 12, 4, 15, 30, 0);
+        Check("çakışma adı biçimi",
+            SyncLogic.ConflictName("rapor.xlsx", stamp) == "rapor (çakışma 2026-12-04 1530).xlsx",
+            SyncLogic.ConflictName("rapor.xlsx", stamp));
+        Check("uzantısız çakışma adı",
+            SyncLogic.ConflictName("notlar", stamp) == "notlar (çakışma 2026-12-04 1530)");
+
+        var seq = string.Join(",", Enumerable.Range(1, 9).Select(SyncLogic.BackoffSeconds));
+        Check("geri çekilme 1,2,4,…,60", seq == "1,2,4,8,16,32,60,60,60", seq);
+        Check("geri çekilme 0 -> 1", SyncLogic.BackoffSeconds(0) == 1);
+
+        Check("201 ok", SyncLogic.Classify(201) == SyncOutcome.Ok);
+        Check("409 çakışma", SyncLogic.Classify(409) == SyncOutcome.Conflict);
+        Check("401 oturum", SyncLogic.Classify(401) == SyncOutcome.Auth);
+        Check("404 yok", SyncLogic.Classify(404) == SyncOutcome.NotFound);
+        Check("429 ve 503 geçici", SyncLogic.Classify(429) == SyncOutcome.Transient && SyncLogic.Classify(503) == SyncOutcome.Transient);
+        Check("413/403/400/411 kalıcı",
+            new[] { 413, 403, 400, 411 }.All(c => SyncLogic.Classify(c) == SyncOutcome.Fatal));
+
+        Check("SHA-256 bilinen değer (abc)",
+            SyncLogic.Sha256Hex(Encoding.UTF8.GetBytes("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        Check("menü metni: ok", SyncLogic.MenuText(@"C:\x\rapor.xlsx", "ok") == "✓ rapor.xlsx");
+        Check("menü metni: çakışma", SyncLogic.MenuText(@"C:\x\rapor.xlsx", "conflict") == "⚠ rapor.xlsx (çakışma)");
+        Check("yol anahtarı büyük/küçük harfe duyarsız",
+            SyncLogic.PathKey(@"C:\Users\A\Rapor.XLSX") == SyncLogic.PathKey(@"c:\users\a\rapor.xlsx"));
+        Check("xlsx Office dosyası, pdf değil", SyncLogic.IsOfficeFile("a.XLSX") && !SyncLogic.IsOfficeFile("a.pdf"));
+    }
+
+    private static void TestSyncStore()
+    {
+        Log.AppendLine("\n[eşitleme bağlantı deposu]");
+        var dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "cdrive-selftest-" + Guid.NewGuid().ToString("N"));
+        var file = System.IO.Path.Combine(dir, "sync-links.json");
+        try
+        {
+            var a = new SyncStore(file);
+            a.Load();
+            a.Add(new SyncLink { LocalPath = @"C:\x\rapor.xlsx", FileId = "f1", LastHash = "abc", LastVersionId = "v1" });
+            a.Update(@"c:\X\RAPOR.xlsx", l => { l.Status = SyncLogic.StatusConflict; l.LastError = "e"; });
+
+            var b = new SyncStore(file);
+            b.Load();
+            var l1 = b.Find(@"C:\x\rapor.xlsx");
+            Check("kaydedilip okundu", l1 is not null && l1.FileId == "f1" && l1.LastVersionId == "v1");
+            Check("büyük/küçük harf farkıyla güncelleme tuttu", l1 is not null && l1.Status == SyncLogic.StatusConflict);
+            Check(".tmp kalıntısı yok (atomik taşıma)", !System.IO.File.Exists(file + ".tmp"));
+            Check("kaldırma çalışıyor", b.Remove(@"C:\x\rapor.xlsx") && b.Snapshot().Count == 0);
+
+            System.IO.File.WriteAllText(file, "{bozuk json");
+            var c = new SyncStore(file);
+            c.Load();
+            Check("bozuk dosya çökertmiyor, boş liste", c.Snapshot().Count == 0);
+        }
+        finally
+        {
+            try { System.IO.Directory.Delete(dir, recursive: true); } catch { }
+        }
     }
 }

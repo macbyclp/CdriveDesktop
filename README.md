@@ -248,6 +248,48 @@ denenirse yeni sertifika üretmek gerekir.
 > değişkene alınmalı), ve `-replace` büyük/küçük harf DUYARSIZ olduğu için
 > XML bildirimindeki `version="1.0"`'ı da bozar (`-creplace` kullanılmalı).
 
+## Dosya eşitleme
+
+Masaüstündeki (ya da herhangi bir klasördeki) bir dosyayı Cdrive'a **bağla**; PC'nde
+her kaydedişin Cdrive'da aynı dosyanın **yeni bir sürümü** olur. Excel/Word gibi
+uygulamalarla çalışırken ayrıca bir şey yapman gerekmez.
+
+**Nasıl bağlanır:** tepsi ikonuna sağ tık → **Eşitleme → Dosya bağla…** → bir ya da
+birkaç dosya seç. Dosya ilk kez sürücünün **köküne** yüklenir ve bağlantı kaydedilir
+(giriş yapmış olman gerekir). Bağlı dosyalar aynı menüde `✓ rapor.xlsx` biçiminde
+listelenir; her birinin altında *Cdrive'da aç*, *Klasörü göster*, *Şimdi eşitle*,
+*Bağlantıyı kaldır* (çakışma varsa ayrıca *Çakışmayı çöz*) bulunur. **Eşitlemeyi
+duraklat** hepsini geçici durdurur.
+
+**Nasıl çalışır:** dosya klasörü izlenir; kayıttan 2 sn sonra (dosya boyutu/zamanı
+oturunca, Excel'in kilidi bırakılınca) içeriğin SHA-256'sı alınır, son gönderilenden
+farklıysa yeni sürüm olarak yüklenir. Ağ hatası / sunucu hatası (5xx, 429) olursa
+1, 2, 4 … 60 sn bekleyerek tekrar denenir. Kaçan olaylara karşı her 60 sn'de bir tam
+tarama da yapılır. `~$…` kilit dosyaları ve `*.tmp` dosyaları yok sayılır. Yükleme,
+dosyanın geçici bir kopyasından yapılır; yükleme sırasında dosya değişse bile
+bozuk/yarım içerik gitmez.
+
+**Çakışma:** Cdrive'daki dosya sen farkında olmadan (web'den, başka biri tarafından)
+değiştiyse sunucu yazmayı reddeder (409). Cdrive'daki sürümün **üzerine yazılmaz**;
+senin yerel sürümün `rapor (çakışma 2026-12-04 1530).xlsx` adıyla **ayrı bir dosya**
+olarak, sürücünün **köküne** kaydedilir, bir balon bildirimi çıkar ve o bağlantının
+eşitlemesi durur (menüde `⚠ … (çakışma)`). Sonra iki seçeneğin var: ayrı kaydedilen
+kopyaya bakıp elle birleştirmek, ya da **Çakışmayı çöz (yerel sürüm kazanır)** ile
+Cdrive'ın güncel sürümünün üstüne yerel dosyayı yeni sürüm olarak yazmak.
+
+**Sınırlar:**
+- **Tek yönlü:** yalnızca PC → Cdrive. Cdrive'da yapılan değişiklikler PC'ye inmez.
+- Yerelde dosyayı **yeniden adlandırmak** Cdrive'daki adı değiştirmez (bağlantı eski
+  yolda "dosya yok" olur; yeni adla yeniden bağlaman gerekir).
+- Yerelde dosyayı **silmek** Cdrive'daki dosyayı silmez; bağlantı "dosya yok" durumuna
+  geçer ve dosya geri gelirse devam eder.
+- **Uygulama çalışıyor olmalı** (tepsi yeterli). Kapalıyken yapılan değişiklikler,
+  uygulama açılınca ilk taramada yakalanır.
+- Oturum açık değilse eşitleme duraklar (bir kez balon çıkar), giriş yapınca devam eder.
+- "Cdrive'da aç": Office dosyalarını Cdrive'ın kendi düzenleyicisinde açar; diğer
+  dosyalarda sürücü kökü açılır (web uygulamasında tek dosyaya giden bir adres bilinmiyor).
+- Bağlantılar `%APPDATA%\Cdrive\sync-links.json` içinde tutulur.
+
 ## Bilinen sınırlar
 
 - Dosya senkronizasyonu **yok** — bu bir kabuk, OneDrive tarzı klasör senkronu değil.

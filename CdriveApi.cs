@@ -36,7 +36,23 @@ public sealed class CdriveApi
         return cookies.Count > 0;
     }
 
-    private async Task<CookieContainer> GetSessionCookiesAsync()
+    /// <summary>
+    /// CoreWebView2 yalnız UI iş parçacığından kullanılabilir; eşitleme servisi ise
+    /// arka plandan çağırıyor. Başka iş parçacığındaysak çerez okumayı UI'a taşıyoruz.
+    /// </summary>
+    private Task<CookieContainer> GetSessionCookiesAsync()
+    {
+        var dispatcher = System.Windows.Application.Current?.Dispatcher;
+        if (dispatcher is null || dispatcher.CheckAccess()) return ReadSessionCookiesAsync();
+        return Task.Run(async () =>
+        {
+            var op = dispatcher.InvokeAsync<Task<CookieContainer>>(() => ReadSessionCookiesAsync());
+            var inner = await op.Task;
+            return await inner;
+        });
+    }
+
+    private async Task<CookieContainer> ReadSessionCookiesAsync()
     {
         var container = new CookieContainer();
         var uri = new Uri(_serverUrl);
@@ -51,14 +67,16 @@ public sealed class CdriveApi
         return container;
     }
 
-    public sealed record UploadResult(bool Ok, string? FileId, string? FileName, string? Error);
+    public sealed record UploadResult(bool Ok, string? FileId, string? FileName, string? Error, string? VersionId = null);
 
     /// <summary>
     /// Tek bir dosyayı sürücünün köküne yükler. Aynı isimde dosya varsa sunucu
     /// tarafı bunu YENİ VERSİYON olarak kaydeder (bkz. POST /api/files) — burada
     /// ayrıca bir şey yapmaya gerek yok.
     /// </summary>
-    public async Task<UploadResult> UploadAsync(string path, CancellationToken token = default)
+    /// <param name="displayName">Sürücüde görünecek ad; verilmezse yerel dosya adı. Eşitleme,
+    /// geçici bir kopyayı asıl adıyla (veya çakışma adıyla) yüklemek için kullanır.</param>
+    public async Task<UploadResult> UploadAsync(string path, CancellationToken token = default, string? displayName = null)
     {
         try
         {
@@ -72,48 +90,167 @@ public sealed class CdriveApi
             using var handler = new HttpClientHandler { CookieContainer = cookies, UseCookies = true };
             using var http = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(30) };
 
-            // SINIR (boundary) TIRNAKSIZ OLMALI.
-            // .NET varsayılan olarak `boundary="..."` diye tırnak içinde yazıyor;
-            // Next.js'in gövde ayrıştırıcısı (undici) bunu kabul etmiyor ve istek
-            // "Failed to parse body as FormData" ile 400 dönüyor. Gerçekten yaşandı.
-            var boundary = "CdriveBoundary" + Guid.NewGuid().ToString("N");
-            using var content = new MultipartFormDataContent(boundary);
-            content.Headers.ContentType!.Parameters.Clear();
-            content.Headers.ContentType.Parameters.Add(
-                new NameValueHeaderValue("boundary", boundary));
-
-            // Dosya akış olarak veriliyor — belleğe tamamen okunmuyor.
-            var stream = File.OpenRead(path);
-            var fileContent = new StreamContent(stream);
-            fileContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-
-            var fileName = Path.GetFileName(path);
-            fileContent.Headers.TryAddWithoutValidation(
-                "Content-Disposition",
-                $"form-data; name=\"file\"; filename=\"{HeaderSafeFileName(fileName)}\"");
-            content.Add(fileContent);
+            var fileName = displayName ?? Path.GetFileName(path);
+            using var content = BuildMultipart(path, fileName, null);
 
             var res = await http.PostAsync($"{_serverUrl}/api/files", content, token);
             var body = await res.Content.ReadAsStringAsync(token);
 
             if (!res.IsSuccessStatusCode)
             {
-                return new UploadResult(false, null, Path.GetFileName(path), ErrorMessageOf(body, res.StatusCode));
+                return new UploadResult(false, null, fileName, ErrorMessageOf(body, res.StatusCode));
             }
 
             string? id = null;
+            string? versionId = null;
             try
             {
                 using var doc = JsonDocument.Parse(body);
                 if (doc.RootElement.TryGetProperty("id", out var idEl)) id = idEl.GetString();
+                versionId = ExtractVersionId(doc.RootElement);
             }
             catch { /* gövde beklenmedik — yükleme yine de başarılı sayılır */ }
 
-            return new UploadResult(true, id, Path.GetFileName(path), null);
+            return new UploadResult(true, id, fileName, null, versionId);
         }
         catch (Exception ex)
         {
-            return new UploadResult(false, null, Path.GetFileName(path), ex.Message);
+            return new UploadResult(false, null, displayName ?? Path.GetFileName(path), ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// multipart gövdesini kurar. Bu kurallar DENENMİŞTİR, değiştirme:
+    /// sınır tırnaksız, dosya adı HeaderSafeFileName'den geçmiş, dosya akış olarak.
+    /// </summary>
+    private static MultipartFormDataContent BuildMultipart(string path, string fileName, string? expectedVersionId)
+    {
+        // SINIR (boundary) TIRNAKSIZ OLMALI.
+        // .NET varsayılan olarak `boundary="..."` diye tırnak içinde yazıyor;
+        // Next.js'in gövde ayrıştırıcısı (undici) bunu kabul etmiyor ve istek
+        // "Failed to parse body as FormData" ile 400 dönüyor. Gerçekten yaşandı.
+        var boundary = "CdriveBoundary" + Guid.NewGuid().ToString("N");
+        var content = new MultipartFormDataContent(boundary);
+        content.Headers.ContentType!.Parameters.Clear();
+        content.Headers.ContentType.Parameters.Add(
+            new NameValueHeaderValue("boundary", boundary));
+
+        if (!string.IsNullOrEmpty(expectedVersionId))
+        {
+            // Düz metin alanı; Content-Type eklenmesin (dosya parçası sanılmasın).
+            var field = new StringContent(expectedVersionId);
+            field.Headers.ContentType = null;
+            field.Headers.TryAddWithoutValidation("Content-Disposition", "form-data; name=\"expectedVersionId\"");
+            content.Add(field);
+        }
+
+        // Dosya akış olarak veriliyor — belleğe tamamen okunmuyor. Akış aranabilir
+        // (FileStream) olduğundan HttpClient Content-Length'i kendisi hesaplar; parçalı
+        // (chunked) gönderim OLMAZ — eşitleme ucu Content-Length istiyor (411).
+        var stream = File.OpenRead(path);
+        var fileContent = new StreamContent(stream);
+        fileContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+        fileContent.Headers.TryAddWithoutValidation(
+            "Content-Disposition",
+            $"form-data; name=\"file\"; filename=\"{HeaderSafeFileName(fileName)}\"");
+        content.Add(fileContent);
+        return content;
+    }
+
+    private static string? ExtractVersionId(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object) return null;
+        foreach (var name in new[] { "versionId", "currentVersionId" })
+        {
+            if (root.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.String)
+                return el.GetString();
+        }
+        if (root.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.Object &&
+            v.TryGetProperty("id", out var vid) && vid.ValueKind == JsonValueKind.String)
+            return vid.GetString();
+        return null;
+    }
+
+    private static string? StringProp(JsonElement root, string name)
+        => root.ValueKind == JsonValueKind.Object && root.TryGetProperty(name, out var el) &&
+           el.ValueKind == JsonValueKind.String ? el.GetString() : null;
+
+    public sealed record SyncInfoResult(SyncOutcome Outcome, string? CurrentVersionId, string? Error);
+    public sealed record SyncUploadResult(SyncOutcome Outcome, string? VersionId, string? CurrentVersionId, string? Error);
+
+    /// <summary>GET /api/files/{id}/sync — dosyanın güncel sürüm kimliğini döner.</summary>
+    public async Task<SyncInfoResult> GetSyncInfoAsync(string fileId, CancellationToken token = default)
+    {
+        try
+        {
+            var cookies = await GetSessionCookiesAsync();
+            if (cookies.Count == 0)
+                return new SyncInfoResult(SyncOutcome.Auth, null, "Önce Cdrive'a giriş yapmalısın");
+
+            using var handler = new HttpClientHandler { CookieContainer = cookies, UseCookies = true };
+            using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(60) };
+            var res = await http.GetAsync($"{_serverUrl}/api/files/{Uri.EscapeDataString(fileId)}/sync", token);
+            var body = await res.Content.ReadAsStringAsync(token);
+
+            var outcome = SyncLogic.Classify((int)res.StatusCode);
+            if (outcome != SyncOutcome.Ok)
+                return new SyncInfoResult(outcome, null, ErrorMessageOf(body, res.StatusCode));
+
+            string? version = null;
+            try
+            {
+                using var doc = JsonDocument.Parse(body);
+                version = StringProp(doc.RootElement, "currentVersionId");
+            }
+            catch { }
+            return new SyncInfoResult(SyncOutcome.Ok, version, null);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            return new SyncInfoResult(SyncOutcome.Transient, null, ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// POST /api/files/{id}/sync — yerel içeriği, var olan Cdrive dosyasının YENİ SÜRÜMÜ
+    /// olarak gönderir. `expectedVersionId` verilirse sunucu, Cdrive'daki sürüm farklıysa
+    /// 409 döner (yazmaz). `path` kararlı bir kopya olmalı (eşitleme geçici kopya verir).
+    /// </summary>
+    public async Task<SyncUploadResult> SyncUploadAsync(
+        string fileId, string path, string fileName, string? expectedVersionId, CancellationToken token = default)
+    {
+        try
+        {
+            var cookies = await GetSessionCookiesAsync();
+            if (cookies.Count == 0)
+                return new SyncUploadResult(SyncOutcome.Auth, null, null, "Önce Cdrive'a giriş yapmalısın");
+
+            using var handler = new HttpClientHandler { CookieContainer = cookies, UseCookies = true };
+            using var http = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(30) };
+            using var content = BuildMultipart(path, fileName, expectedVersionId);
+
+            var res = await http.PostAsync($"{_serverUrl}/api/files/{Uri.EscapeDataString(fileId)}/sync", content, token);
+            var body = await res.Content.ReadAsStringAsync(token);
+
+            var outcome = SyncLogic.Classify((int)res.StatusCode);
+            string? versionId = null, currentVersionId = null;
+            try
+            {
+                using var doc = JsonDocument.Parse(body);
+                versionId = StringProp(doc.RootElement, "versionId");
+                currentVersionId = StringProp(doc.RootElement, "currentVersionId");
+            }
+            catch { }
+
+            if (outcome == SyncOutcome.Ok)
+                return new SyncUploadResult(SyncOutcome.Ok, versionId, null, null);
+            return new SyncUploadResult(outcome, null, currentVersionId, ErrorMessageOf(body, res.StatusCode));
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            return new SyncUploadResult(SyncOutcome.Transient, null, null, ex.Message);
         }
     }
 

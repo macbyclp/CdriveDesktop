@@ -24,6 +24,9 @@ public sealed class Settings
     /// <summary>Bildirim yoklama aralığı (saniye). Çok küçük değer sunucuyu boşuna yorar.</summary>
     public int PollSeconds { get; set; } = 60;
 
+    /// <summary>Dosya eşitlemesi duraklatıldı mı (tepsi menüsü > Eşitleme > Eşitlemeyi duraklat).</summary>
+    public bool SyncPaused { get; set; }
+
     // Pencere konumu/boyutu — kapanışta yazılır, açılışta geri yüklenir.
     public double WindowWidth { get; set; } = 1280;
     public double WindowHeight { get; set; } = 860;
