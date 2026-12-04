@@ -20,6 +20,19 @@ public enum SyncOutcome
     Fatal,
 }
 
+/// <summary>Bir tur sonunda ne yapılacak.</summary>
+public enum SyncAction
+{
+    /// <summary>İki taraf da bildiğimiz hâlde — yapacak iş yok.</summary>
+    None,
+    /// <summary>Yalnız yerel değişti — Cdrive'a yeni sürüm yükle.</summary>
+    Upload,
+    /// <summary>Yalnız Cdrive değişti — yerel dosyayı Cdrive'daki sürümle değiştir.</summary>
+    Download,
+    /// <summary>İkisi de değişti — Cdrive sürümünü yanına kopyala, sonra yereli yükle.</summary>
+    Conflict,
+}
+
 /// <summary>
 /// Klasör/dosya eşitlemesinin SAF mantığı — G/Ç ve arayüz yok, o yüzden
 /// `--selftest` ile pencere açmadan sınanabiliyor.
@@ -60,6 +73,52 @@ public static class SyncLogic
         var ext = Path.GetExtension(fileName);
         var stamp = now.ToString("yyyy-MM-dd HHmm", CultureInfo.InvariantCulture);
         return $"{stem} (çakışma {stamp}){ext}";
+    }
+
+    /// <summary>
+    /// Çift yönlü çakışmada Cdrive'daki sürümün YEREL klasöre kaydedileceği ad:
+    /// "rapor (Cdrive sürümü 2026-12-04 1530).xlsx".
+    /// </summary>
+    public static string CloudCopyName(string fileName, DateTime now)
+    {
+        var stem = Path.GetFileNameWithoutExtension(fileName);
+        var ext = Path.GetExtension(fileName);
+        var stamp = now.ToString("yyyy-MM-dd HHmm", CultureInfo.InvariantCulture);
+        return $"{stem} (Cdrive sürümü {stamp}){ext}";
+    }
+
+    /// <summary>`path` varsa "ad (2).uzantı", "ad (3).uzantı"… ile boş bir ad bulur.</summary>
+    public static string UniquePath(string path, Func<string, bool> exists)
+    {
+        if (!exists(path)) return path;
+        var dir = Path.GetDirectoryName(path) ?? "";
+        var stem = Path.GetFileNameWithoutExtension(path);
+        var ext = Path.GetExtension(path);
+        for (var i = 2; i < 1000; i++)
+        {
+            var candidate = Path.Combine(dir, $"{stem} ({i}){ext}");
+            if (!exists(candidate)) return candidate;
+        }
+        return Path.Combine(dir, $"{stem} ({Guid.NewGuid():N}){ext}");
+    }
+
+    /// <summary>
+    /// Çift yönlü karar. Yerel değişiklik = içerik özeti son eşitlenenden farklı;
+    /// Cdrive değişikliği = güncel sürüm kimliği son bildiğimizden farklı. Bilinmeyen
+    /// (null) uzak sürüm "değişmedi" sayılır — sunucuya ulaşamadıysak yerel dosyayı ezmeyiz.
+    /// </summary>
+    public static SyncAction Decide(string? lastHash, string localHash, string? lastVersionId, string? remoteVersionId)
+    {
+        var localChanged = !string.Equals(localHash, lastHash, StringComparison.Ordinal);
+        var remoteChanged = !string.IsNullOrEmpty(remoteVersionId)
+                            && !string.Equals(remoteVersionId, lastVersionId, StringComparison.Ordinal);
+        return (localChanged, remoteChanged) switch
+        {
+            (false, false) => SyncAction.None,
+            (true, false) => SyncAction.Upload,
+            (false, true) => SyncAction.Download,
+            _ => SyncAction.Conflict,
+        };
     }
 
     /// <summary>

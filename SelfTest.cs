@@ -310,6 +310,32 @@ public static class SelfTest
         Check("yol anahtarı büyük/küçük harfe duyarsız",
             SyncLogic.PathKey(@"C:\Users\A\Rapor.XLSX") == SyncLogic.PathKey(@"c:\users\a\rapor.xlsx"));
         Check("xlsx Office dosyası, pdf değil", SyncLogic.IsOfficeFile("a.XLSX") && !SyncLogic.IsOfficeFile("a.pdf"));
+
+        Log.AppendLine("\n[çift yönlü eşitleme kararı]");
+        Check("hiçbiri değişmedi -> None", SyncLogic.Decide("h1", "h1", "v1", "v1") == SyncAction.None);
+        Check("yalnız yerel -> Upload", SyncLogic.Decide("h1", "h2", "v1", "v1") == SyncAction.Upload);
+        Check("yalnız Cdrive -> Download", SyncLogic.Decide("h1", "h1", "v1", "v2") == SyncAction.Download);
+        Check("ikisi de -> Conflict", SyncLogic.Decide("h1", "h2", "v1", "v2") == SyncAction.Conflict);
+        Check("uzak sürüm bilinmiyorsa yerel ezilmez",
+            SyncLogic.Decide("h1", "h1", "v1", null) == SyncAction.None && SyncLogic.Decide("h1", "h1", "v1", "") == SyncAction.None);
+        Check("uzak bilinmiyor + yerel değişti -> Upload", SyncLogic.Decide("h1", "h2", "v1", null) == SyncAction.Upload);
+        Check("ilk sürüm kimliği yoksa (null) yeni kimlik Download",
+            SyncLogic.Decide("h1", "h1", null, "v2") == SyncAction.Download);
+        Check("Cdrive kopya adı biçimi",
+            SyncLogic.CloudCopyName("rapor.xlsx", stamp) == "rapor (Cdrive sürümü 2026-12-04 1530).xlsx",
+            SyncLogic.CloudCopyName("rapor.xlsx", stamp));
+        var taken = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            @"C:\x\a (Cdrive sürümü 2026-12-04 1530).xlsx",
+            @"C:\x\a (Cdrive sürümü 2026-12-04 1530) (2).xlsx",
+        };
+        Check("boş ad olduğu gibi", SyncLogic.UniquePath(@"C:\x\b.xlsx", taken.Contains) == @"C:\x\b.xlsx");
+        var uniq = SyncLogic.UniquePath(@"C:\x\a (Cdrive sürümü 2026-12-04 1530).xlsx", taken.Contains);
+        Check("dolu ad (3) ile ayrılıyor", uniq == @"C:\x\a (Cdrive sürümü 2026-12-04 1530) (3).xlsx", uniq);
+        Check("Cdrive kopyası eşitlemede yok sayılmıyor (kullanıcı görsün)",
+            !SyncLogic.IsIgnoredFileName(SyncLogic.CloudCopyName("rapor.xlsx", stamp)));
+        Check("yerele yazma ara dosyası (.cdrive.tmp) yok sayılıyor",
+            SyncLogic.IsIgnoredFileName(@"C:\x\.0123abcd.cdrive.tmp"));
     }
 
     private static void TestSyncStore()
