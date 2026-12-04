@@ -5,8 +5,9 @@ using Microsoft.Web.WebView2.Core;
 namespace CdriveDesktop;
 
 /// <summary>
-/// Tek yönlü (PC → Cdrive) dosya eşitleme. Bağlanan her yerel dosya, Cdrive'daki bir
-/// dosyaya karşılık gelir; yerelde her kayıt Cdrive'da AYNI dosyanın yeni bir SÜRÜMÜ olur.
+/// Çift yönlü dosya eşitleme. Bağlanan her yerel dosya, Cdrive'daki bir dosyaya karşılık
+/// gelir; yerelde her kayıt Cdrive'da AYNI dosyanın yeni bir SÜRÜMÜ olur, Cdrive'da (web'den
+/// ya da başka biri tarafından) yeni sürüm oluşunca da yerel dosya onunla değiştirilir.
 ///
 /// Neden böyle:
 ///  - FileSystemWatcher tek başına güvenilmez (arabellek taşması, ağ sürücüleri), o yüzden
@@ -17,8 +18,12 @@ namespace CdriveDesktop;
 ///    boyutu/zamanı kararlı olana ve FileShare.ReadWrite ile açılabilene dek tekrar deniyoruz.
 ///  - Yükleme, dosyanın GEÇİCİ BİR KOPYASINDAN yapılır: hash ile gönderilen bayt'lar
 ///    aynı olsun, yükleme sırasında dosya değişirse Content-Length bozulmasın.
-///  - Çakışmada (409) Cdrive'daki sürümün üstüne ASLA yazılmaz; yerel içerik ayrı bir
-///    dosya olarak (sürücü köküne) kaydedilir ve o bağlantı için eşitleme durur.
+///  - Cdrive → PC: her taramada (30 sn) güncel sürüm kimliği sorulur. Yerel dosya son
+///    eşitlemeden beri DEĞİŞMEDİYSE indirilip yerinde değiştirilir. Dosya açık/kilitliyse
+///    (Excel) yazılamaz; kullanıcıya bir kez söylenir, kapatılınca güncellenir.
+///  - Çakışma (iki taraf da değişti): hiçbir şey kaybolmaz. Cdrive'daki sürüm yerel
+///    dosyanın yanına "ad (Cdrive sürümü …)" olarak indirilir, sonra yerel içerik Cdrive'a
+///    yeni sürüm olarak yüklenir (eski Cdrive sürümü sürüm geçmişinde de durur).
 ///
 /// CoreWebView2 yalnız UI iş parçacığından kullanılabilir; CdriveApi çerez okumayı
 /// kendisi UI'a taşıyor, bu sınıf arka plan iş parçacıklarında rahatça çalışır.
@@ -26,7 +31,7 @@ namespace CdriveDesktop;
 public sealed class SyncService : IDisposable
 {
     private const int DebounceMs = 2000;
-    private const int RescanMs = 60_000;
+    private const int RescanMs = 30_000;
 
     private readonly Settings _settings;
     private readonly CoreWebView2 _core;
@@ -406,6 +411,10 @@ public sealed class SyncService : IDisposable
                     ClearShown(key);
                     RaiseChanged();
                 }
+                // Yerel değişmedi: Cdrive'da yeni sürüm var mı?
+                var pullApi = NewApi();
+                if (await pullApi.IsSignedInAsync())
+                    await PullIfRemoteChangedAsync(pullApi, key, link, manual, ct);
                 return;
             }
         }
@@ -460,7 +469,9 @@ public sealed class SyncService : IDisposable
                 }
                 ResetFailures(key);
                 ClearShown(key);
-                if (manual) Notify("Cdrive eşitleme", $"{name} zaten güncel.");
+                // Yerel değişmedi: Cdrive'da yeni sürüm var mı?
+                var pulled = await PullIfRemoteChangedAsync(api, key, link, manual, ct);
+                if (manual && !pulled) Notify("Cdrive eşitleme", $"{name} zaten güncel.");
                 return;
             }
 
@@ -486,7 +497,7 @@ public sealed class SyncService : IDisposable
                     break;
 
                 case SyncOutcome.Conflict:
-                    await HandleConflictAsync(api, key, link, tmp, hash, sig.Value, ct);
+                    await HandleConflictAsync(api, key, link, tmp, hash, sig.Value, res.CurrentVersionId, ct);
                     break;
 
                 case SyncOutcome.Auth:
@@ -530,37 +541,197 @@ public sealed class SyncService : IDisposable
     }
 
     /// <summary>
-    /// 409: Cdrive'daki dosya bizim bilmediğimiz bir sürüme sahip. Üzerine YAZMA; yerel
-    /// içeriği ayrı bir dosya olarak (sürücü köküne) kaydet ve bu bağlantıyı durdur.
+    /// Yerel dosya son eşitlemeden beri değişmediyse ve Cdrive'da yeni sürüm varsa onu indirip
+    /// yerel dosyanın yerine koyar. true: yerel dosya güncellendi (ya da güncellemesi denendi).
+    /// </summary>
+    private async Task<bool> PullIfRemoteChangedAsync(CdriveApi api, string key, SyncLink link, bool manual, CancellationToken ct)
+    {
+        var path = link.LocalPath;
+        var name = Path.GetFileName(path);
+
+        var info = await api.GetSyncInfoAsync(link.FileId, ct);
+        switch (info.Outcome)
+        {
+            case SyncOutcome.Ok:
+                break;
+            case SyncOutcome.Auth:
+            case SyncOutcome.Transient:
+                // Sessizce bir sonraki taramaya bırak (yerel değişiklik yok, kaybedilecek bir şey yok).
+                Log.Write($"eşitleme: {name} uzak sürüm sorulamadı ({info.Error})");
+                return false;
+            default:
+            {
+                var msg = info.Outcome == SyncOutcome.NotFound
+                    ? "Cdrive'da dosya bulunamadı ya da erişimin kalmadı"
+                    : (info.Error ?? "Bilinmeyen hata");
+                if (link.Status != SyncLogic.StatusError || link.LastError != msg)
+                {
+                    _store.Update(path, l => { l.Status = SyncLogic.StatusError; l.LastError = msg; });
+                    RaiseChanged();
+                }
+                NotifyOnce(key, "Cdrive eşitleme — hata", $"{name}: {msg}");
+                return false;
+            }
+        }
+
+        var action = SyncLogic.Decide(link.LastHash, link.LastHash ?? "", link.LastVersionId, info.CurrentVersionId);
+        if (action != SyncAction.Download)
+        {
+            if (link.Status == SyncLogic.StatusError)
+            {
+                _store.Update(path, l => { l.Status = SyncLogic.StatusOk; l.LastError = null; });
+                ClearShown(key);
+                RaiseChanged();
+            }
+            return false;
+        }
+
+        var dir = Path.GetDirectoryName(path) ?? "";
+        var dlTmp = Path.Combine(Path.GetTempPath(), "cdrive-pull-" + Guid.NewGuid().ToString("N") + ".tmp");
+        // Aynı klasörde, eşitlemenin yok saydığı (.tmp) bir ara dosya: taşıma aynı birimde atomik olsun.
+        var staging = Path.Combine(dir, "." + Guid.NewGuid().ToString("N") + ".cdrive.tmp");
+        try
+        {
+            var dl = await api.DownloadAsync(link.FileId, dlTmp, ct);
+            if (dl.Outcome != SyncOutcome.Ok || dl.Hash is null)
+            {
+                var n = NextFailure(key);
+                var wait = SyncLogic.BackoffSeconds(n);
+                Log.Write($"eşitleme: {name} indirilemedi ({dl.Error}); {wait} sn sonra tekrar");
+                if (dl.Outcome == SyncOutcome.Transient) Schedule(key, wait * 1000);
+                return true;
+            }
+
+            // Yazmadan hemen önce: yerel dosya bu arada değişti mi? Değiştiyse ezme —
+            // bir sonraki tur yükleme yolundan geçer, sunucu 409 verir, çakışma işlenir.
+            try
+            {
+                var (checkTmp, nowHash, _) = await SnapshotAsync(path, ct);
+                try { File.Delete(checkTmp); } catch { }
+                if (!string.Equals(nowHash, link.LastHash, StringComparison.Ordinal))
+                {
+                    Schedule(key, DebounceMs);
+                    return true;
+                }
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { /* aşağıda taşıma da başarısız olur */ }
+
+            try
+            {
+                File.Copy(dlTmp, staging, overwrite: true);
+                File.Move(staging, path, overwrite: true);
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                try { File.Delete(staging); } catch { }
+                var n = NextFailure(key);
+                var wait = SyncLogic.BackoffSeconds(n);
+                Log.Write($"eşitleme: {name} yerele yazılamadı ({ex.Message}); {wait} sn sonra tekrar");
+                NotifyOnce(key, "Cdrive eşitleme",
+                    $"{name} Cdrive'da güncellendi ama dosya açık olduğu için bilgisayarına yazılamadı. Dosyayı kapatınca güncellenecek.");
+                Schedule(key, wait * 1000);
+                return true;
+            }
+
+            var versionId = dl.VersionId ?? info.CurrentVersionId;
+            _store.Update(path, l =>
+            {
+                l.LastHash = dl.Hash;
+                l.LastVersionId = versionId;
+                l.LastSyncedAt = DateTime.Now;
+                l.Status = SyncLogic.StatusOk;
+                l.LastError = null;
+            });
+            var newSig = Stat(path);
+            if (newSig is not null) RememberHandled(key, newSig.Value);
+            ResetFailures(key);
+            ClearShown(key);
+            Log.Write($"eşitleme: {name} <- Cdrive sürümü {versionId}");
+            Notify("Cdrive eşitleme", $"{name} Cdrive'daki yeni sürümle güncellendi.");
+            RaiseChanged();
+            return true;
+        }
+        finally
+        {
+            try { File.Delete(dlTmp); } catch { }
+            try { if (File.Exists(staging)) File.Delete(staging); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// 409: iki taraf da değişti. Hiçbir şey kaybolmasın diye önce Cdrive'daki sürümü yerel
+    /// dosyanın YANINA "ad (Cdrive sürümü …)" olarak indir, sonra yerel içeriği o sürümün
+    /// üstüne yeni sürüm olarak yükle (Cdrive sürüm geçmişinde eskisi de durur).
     /// </summary>
     private async Task HandleConflictAsync(
-        CdriveApi api, string key, SyncLink link, string tmp, string hash, (long Len, long Ticks) sig, CancellationToken ct)
+        CdriveApi api, string key, SyncLink link, string tmp, string hash, (long Len, long Ticks) sig,
+        string? currentVersionId, CancellationToken ct)
     {
-        var name = Path.GetFileName(link.LocalPath);
-        var conflictName = SyncLogic.ConflictName(name, DateTime.Now);
-        var up = await api.UploadAsync(tmp, ct, conflictName);
-        if (!up.Ok)
+        var path = link.LocalPath;
+        var name = Path.GetFileName(path);
+        var dir = Path.GetDirectoryName(path) ?? "";
+
+        var dlTmp = Path.Combine(Path.GetTempPath(), "cdrive-pull-" + Guid.NewGuid().ToString("N") + ".tmp");
+        string copyPath;
+        string? cloudVersion;
+        try
         {
-            // Ayrı kopya da kaydedilemedi: veri kaybı olmasın diye durumu çakışma YAPMA, tekrar dene.
+            var dl = await api.DownloadAsync(link.FileId, dlTmp, ct);
+            if (dl.Outcome != SyncOutcome.Ok)
+            {
+                var n = NextFailure(key);
+                var wait = SyncLogic.BackoffSeconds(n);
+                Log.Write($"eşitleme: {name} çakışmada Cdrive sürümü indirilemedi ({dl.Error}); {wait} sn sonra tekrar");
+                Schedule(key, wait * 1000);
+                return;
+            }
+            cloudVersion = dl.VersionId ?? currentVersionId;
+            copyPath = SyncLogic.UniquePath(
+                Path.Combine(dir, SyncLogic.CloudCopyName(name, DateTime.Now)), File.Exists);
+            File.Copy(dlTmp, copyPath, overwrite: false);
+        }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+        {
             var n = NextFailure(key);
             var wait = SyncLogic.BackoffSeconds(n);
-            Log.Write($"eşitleme: {name} çakışma kopyası yüklenemedi ({up.Error}); {wait} sn sonra tekrar");
-            NotifyOnce(key, "Cdrive eşitleme — çakışma", $"{name} Cdrive'da değişmiş ama senin sürümün kaydedilemedi: {up.Error}. Tekrar denenecek.");
+            Log.Write($"eşitleme: {name} çakışma kopyası yazılamadı ({ex.Message}); {wait} sn sonra tekrar");
             Schedule(key, wait * 1000);
             return;
         }
-
-        _store.Update(link.LocalPath, l =>
+        finally
         {
-            l.Status = SyncLogic.StatusConflict;
-            l.LastError = $"Cdrive'da da değişmiş; yerel sürüm \"{conflictName}\" olarak ayrı kaydedildi";
-        });
-        RememberHandled(key, sig);
-        ResetFailures(key);
-        Log.Write($"eşitleme: {name} çakışma -> {conflictName}");
-        Notify("Cdrive eşitleme — çakışma",
-            $"{name} Cdrive'da da değişmiş; senin sürümün ayrı kaydedildi: \"{conflictName}\" (sürücünün KÖKÜNDE). Bu dosyanın eşitlemesi durdu — tepsi menüsünden çözebilirsin.");
-        RaiseChanged();
+            try { File.Delete(dlTmp); } catch { }
+        }
+
+        // Cdrive sürümü artık yerelde güvende: onu "bilinen" sürüm say. Yükleme aşağıda başarısız
+        // olsa bile sonraki deneme bu kimlikle gider ve ikinci bir kopya üretmez.
+        _store.Update(path, l => l.LastVersionId = cloudVersion);
+        Log.Write($"eşitleme: {name} çakışma -> Cdrive sürümü {Path.GetFileName(copyPath)} olarak kaydedildi");
+
+        var res = await api.SyncUploadAsync(link.FileId, tmp, name, cloudVersion, ct);
+        if (res.Outcome == SyncOutcome.Ok)
+        {
+            _store.Update(path, l =>
+            {
+                l.LastHash = hash;
+                l.LastVersionId = res.VersionId ?? l.LastVersionId;
+                l.LastSyncedAt = DateTime.Now;
+                l.Status = SyncLogic.StatusOk;
+                l.LastError = null;
+            });
+            RememberHandled(key, sig);
+            ResetFailures(key);
+            ClearShown(key);
+            Notify("Cdrive eşitleme — çakışma",
+                $"{name} hem burada hem Cdrive'da değişmişti. Senin sürümün Cdrive'a yüklendi; Cdrive'daki sürüm yanına \"{Path.GetFileName(copyPath)}\" olarak kaydedildi.");
+            RaiseChanged();
+            return;
+        }
+
+        var n2 = NextFailure(key);
+        var wait2 = SyncLogic.BackoffSeconds(n2);
+        Log.Write($"eşitleme: {name} çakışma sonrası yükleme başarısız ({res.Outcome}: {res.Error}); {wait2} sn sonra tekrar");
+        Schedule(key, res.Outcome == SyncOutcome.Conflict ? DebounceMs : wait2 * 1000);
     }
 
     // --- kullanıcı eylemleri (tepsi menüsü) ---
@@ -691,7 +862,7 @@ public sealed class SyncService : IDisposable
                     if (sig is not null) RememberHandled(SyncLogic.PathKey(path), sig.Value);
                     RefreshWatchers();
                     Log.Write($"eşitleme: bağlandı {path} -> {up.FileId} sürüm={versionId}");
-                    Notify("Cdrive eşitleme", $"{name} bağlandı. Bundan sonra yerelde kaydettikçe Cdrive'da yeni sürüm olur.");
+                    Notify("Cdrive eşitleme", $"{name} bağlandı. Burada kaydettikçe Cdrive'da yeni sürüm olur; Cdrive'da değişince de buradaki dosya güncellenir.");
                     RaiseChanged();
                 }
                 finally

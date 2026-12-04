@@ -212,6 +212,63 @@ public sealed class CdriveApi
         }
     }
 
+    public sealed record DownloadResult(SyncOutcome Outcome, string? VersionId, string? Hash, long Length, string? Error);
+
+    /// <summary>
+    /// GET /api/files/{id} — Cdrive'daki güncel içeriği `destPath`'e akış hâlinde indirir ve
+    /// SHA-256'sını hesaplar. Sürüm kimliği X-Cdrive-Version-Id başlığından gelir (eski
+    /// sunucuda yoksa null); böylece indirilen baytlar ile kaydedilen kimlik hep eşleşir.
+    /// </summary>
+    public async Task<DownloadResult> DownloadAsync(string fileId, string destPath, CancellationToken token = default)
+    {
+        try
+        {
+            var cookies = await GetSessionCookiesAsync();
+            if (cookies.Count == 0)
+                return new DownloadResult(SyncOutcome.Auth, null, null, 0, "Önce Cdrive'a giriş yapmalısın");
+
+            using var handler = new HttpClientHandler { CookieContainer = cookies, UseCookies = true };
+            using var http = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(30) };
+            using var res = await http.GetAsync(
+                $"{_serverUrl}/api/files/{Uri.EscapeDataString(fileId)}", HttpCompletionOption.ResponseHeadersRead, token);
+
+            var outcome = SyncLogic.Classify((int)res.StatusCode);
+            if (outcome != SyncOutcome.Ok)
+            {
+                var body = await res.Content.ReadAsStringAsync(token);
+                return new DownloadResult(outcome, null, null, 0, ErrorMessageOf(body, res.StatusCode));
+            }
+
+            string? versionId = res.Headers.TryGetValues("X-Cdrive-Version-Id", out var vals) ? vals.FirstOrDefault() : null;
+            var expected = res.Content.Headers.ContentLength;
+
+            using var sha = System.Security.Cryptography.IncrementalHash.CreateHash(
+                System.Security.Cryptography.HashAlgorithmName.SHA256);
+            long total = 0;
+            await using (var input = await res.Content.ReadAsStreamAsync(token))
+            await using (var output = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+            {
+                var buf = new byte[81920];
+                int n;
+                while ((n = await input.ReadAsync(buf.AsMemory(0, buf.Length), token)) > 0)
+                {
+                    sha.AppendData(buf, 0, n);
+                    await output.WriteAsync(buf.AsMemory(0, n), token);
+                    total += n;
+                }
+            }
+            if (expected.HasValue && expected.Value != total)
+                return new DownloadResult(SyncOutcome.Transient, null, null, total, "İndirme yarıda kesildi");
+
+            return new DownloadResult(SyncOutcome.Ok, versionId, SyncLogic.ToHex(sha.GetHashAndReset()), total, null);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            return new DownloadResult(SyncOutcome.Transient, null, null, 0, ex.Message);
+        }
+    }
+
     /// <summary>
     /// POST /api/files/{id}/sync — yerel içeriği, var olan Cdrive dosyasının YENİ SÜRÜMÜ
     /// olarak gönderir. `expectedVersionId` verilirse sunucu, Cdrive'daki sürüm farklıysa

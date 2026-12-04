@@ -250,9 +250,10 @@ denenirse yeni sertifika üretmek gerekir.
 
 ## Dosya eşitleme
 
-Masaüstündeki (ya da herhangi bir klasördeki) bir dosyayı Cdrive'a **bağla**; PC'nde
-her kaydedişin Cdrive'da aynı dosyanın **yeni bir sürümü** olur. Excel/Word gibi
-uygulamalarla çalışırken ayrıca bir şey yapman gerekmez.
+Masaüstündeki (ya da herhangi bir klasördeki) bir dosyayı Cdrive'a **bağla**; eşitleme
+**çift yönlüdür**: PC'nde her kaydedişin Cdrive'da aynı dosyanın **yeni bir sürümü** olur,
+Cdrive'da (web'den ya da başka biri tarafından) yapılan değişiklik de PC'deki dosyaya iner.
+Excel/Word gibi uygulamalarla çalışırken ayrıca bir şey yapman gerekmez.
 
 **Nasıl bağlanır:** tepsi ikonuna sağ tık → **Eşitleme → Dosya bağla…** → bir ya da
 birkaç dosya seç. Dosya ilk kez sürücünün **köküne** yüklenir ve bağlantı kaydedilir
@@ -264,21 +265,25 @@ duraklat** hepsini geçici durdurur.
 **Nasıl çalışır:** dosya klasörü izlenir; kayıttan 2 sn sonra (dosya boyutu/zamanı
 oturunca, Excel'in kilidi bırakılınca) içeriğin SHA-256'sı alınır, son gönderilenden
 farklıysa yeni sürüm olarak yüklenir. Ağ hatası / sunucu hatası (5xx, 429) olursa
-1, 2, 4 … 60 sn bekleyerek tekrar denenir. Kaçan olaylara karşı her 60 sn'de bir tam
+1, 2, 4 … 60 sn bekleyerek tekrar denenir. Kaçan olaylara karşı her 30 sn'de bir tam
 tarama da yapılır. `~$…` kilit dosyaları ve `*.tmp` dosyaları yok sayılır. Yükleme,
 dosyanın geçici bir kopyasından yapılır; yükleme sırasında dosya değişse bile
 bozuk/yarım içerik gitmez.
 
-**Çakışma:** Cdrive'daki dosya sen farkında olmadan (web'den, başka biri tarafından)
-değiştiyse sunucu yazmayı reddeder (409). Cdrive'daki sürümün **üzerine yazılmaz**;
-senin yerel sürümün `rapor (çakışma 2026-12-04 1530).xlsx` adıyla **ayrı bir dosya**
-olarak, sürücünün **köküne** kaydedilir, bir balon bildirimi çıkar ve o bağlantının
-eşitlemesi durur (menüde `⚠ … (çakışma)`). Sonra iki seçeneğin var: ayrı kaydedilen
-kopyaya bakıp elle birleştirmek, ya da **Çakışmayı çöz (yerel sürüm kazanır)** ile
-Cdrive'ın güncel sürümünün üstüne yerel dosyayı yeni sürüm olarak yazmak.
+**Cdrive → PC:** her taramada (30 sn) Cdrive'daki güncel sürüm sorulur. Yerel dosya
+son eşitlemeden beri değişmediyse yeni sürüm indirilip yerel dosyanın yerine konur ve
+bir balon çıkar. Dosya o an Excel/Word'de **açıksa** üzerine yazılamaz; bir kez haber
+verilir, dosyayı kapatınca birkaç saniye içinde güncellenir.
+
+**Çakışma (iki tarafta da değişiklik):** hiçbir şey kaybolmaz. Cdrive'daki sürüm yerel
+dosyanın **yanına** `rapor (Cdrive sürümü 2026-12-04 1530).xlsx` adıyla indirilir, sonra
+senin yerel sürümün Cdrive'a yeni sürüm olarak yüklenir (Cdrive'daki eski hâl sürüm
+geçmişinde de durur). Balon bildirimi iki dosyanın adını söyler; gerekiyorsa elle
+birleştirirsin. Eski sürümlerden kalan `⚠ … (çakışma)` bağlantıları için menüdeki
+**Çakışmayı çöz (yerel sürüm kazanır)** hâlâ çalışır.
 
 **Sınırlar:**
-- **Tek yönlü:** yalnızca PC → Cdrive. Cdrive'da yapılan değişiklikler PC'ye inmez.
+- Cdrive'dan inen değişiklik ~30 sn içinde gelir (anlık değil).
 - Yerelde dosyayı **yeniden adlandırmak** Cdrive'daki adı değiştirmez (bağlantı eski
   yolda "dosya yok" olur; yeni adla yeniden bağlaman gerekir).
 - Yerelde dosyayı **silmek** Cdrive'daki dosyayı silmez; bağlantı "dosya yok" durumuna
